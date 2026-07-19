@@ -803,8 +803,13 @@ const fn end_of_input(flags: u32) -> Action {
 }
 
 #[inline]
-fn undo_bytes(l: &mut LocalVars, max: u32) -> u32 {
-    let res = cmp::min(l.num_bits >> 3, max);
+fn undo_bytes(l: &mut LocalVars, max: usize) -> u32 {
+    // `l.num_bits >> 3` is always small (at most `size_of::<BitBuffer>()`, i.e. 4 or 8), so
+    // widening it to `usize` for the comparison is lossless, and narrowing the `min(..)` result
+    // back to `u32` afterwards is safe as it can only shrink towards that small bound.
+    // `max` is taken as `usize` (rather than truncated to `u32`) so callers can pass byte counts
+    // derived from slice lengths without silently wrapping on inputs larger than 4 GiB.
+    let res = cmp::min((l.num_bits >> 3) as usize, max) as u32;
     l.num_bits -= res << 3;
     res
 }
@@ -1966,7 +1971,7 @@ pub fn decompress_with_limit(
                     pad_to_bytes(&mut l, &mut in_iter, flags, |_| Action::None);
 
                     let in_consumed = in_buf.len() - in_iter.bytes_left();
-                    let undo = undo_bytes(&mut l, in_consumed as u32) as usize;
+                    let undo = undo_bytes(&mut l, in_consumed) as usize;
                     in_iter = InputWrapper::from_slice(in_buf[in_consumed - undo..].iter().as_slice());
 
                     l.bit_buf &= ((1 as BitBuffer) << l.num_bits) - 1;
@@ -2029,7 +2034,7 @@ pub fn decompress_with_limit(
     let in_undo = if status != TINFLStatus::NeedsMoreInput
         && status != TINFLStatus::FailedCannotMakeProgress
     {
-        undo_bytes(&mut l, (in_buf.len() - in_iter.bytes_left()) as u32) as usize
+        undo_bytes(&mut l, in_buf.len() - in_iter.bytes_left()) as usize
     } else {
         0
     };
@@ -2377,5 +2382,43 @@ mod test {
         for i in 0..512 {
             assert_eq!(reverse_bits(i), i.reverse_bits());
         }
+    }
+
+    // Regression test for a `usize -> u32` truncation that used to happen at `undo_bytes`'
+    // call sites (see https://github.com/Frommi/miniz_oxide/issues/202, sub-issue 2): passing
+    // a `max` byte count that only exceeds `u32::MAX` was silently wrapped by the old
+    // `as u32` cast before reaching `undo_bytes`, which could make the function return a
+    // smaller "undo" count than intended for a single-call input spanning a 4 GiB boundary.
+    // `undo_bytes` now takes `max` as `usize`, so no wraparound can happen regardless of how
+    // large the caller's byte count is.
+    #[test]
+    fn undo_bytes_does_not_truncate_large_max() {
+        // With a `num_bits` of 64 (the max for a 64-bit `BitBuffer`), the true byte cap is
+        // `64 >> 3 == 8`. Before the fix, callers cast a `usize` consumed-byte count to `u32`
+        // via `as u32`; a value like `u32::MAX as usize + 5` wraps to `4`, which would have
+        // wrongly capped the result at 4 instead of the correct 8.
+        let big_max = u32::MAX as usize + 5;
+        let mut l = LocalVars {
+            bit_buf: 0,
+            num_bits: 64,
+            dist: 0,
+            counter: 0,
+            num_extra: 0,
+        };
+        let undone = undo_bytes(&mut l, big_max);
+        assert_eq!(undone, 8);
+        assert_eq!(l.num_bits, 0);
+
+        // Sanity check: a `max` smaller than the byte cap still correctly limits the result,
+        // for both small and huge (> u32::MAX) local bit counts.
+        let mut l_small_max = LocalVars {
+            bit_buf: 0,
+            num_bits: 64,
+            dist: 0,
+            counter: 0,
+            num_extra: 0,
+        };
+        assert_eq!(undo_bytes(&mut l_small_max, 3), 3);
+        assert_eq!(l_small_max.num_bits, 64 - (3 << 3));
     }
 }

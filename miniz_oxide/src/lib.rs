@@ -10,12 +10,13 @@
 ## Simple compression/decompression:
 ``` rust
 
-use miniz_oxide::inflate::decompress_to_vec;
+use miniz_oxide::inflate::decompress_to_vec_with_limit;
 use miniz_oxide::deflate::compress_to_vec;
 
 fn roundtrip(data: &[u8]) {
     let compressed = compress_to_vec(data, 6);
-    let decompressed = decompress_to_vec(compressed.as_slice()).expect("Failed to decompress!");
+    // Limit max output size to avoid unbounded allocation on large/malformed input.
+    let decompressed = decompress_to_vec_with_limit(compressed.as_slice(), 60000).expect("Failed to decompress!");
 #   let _ = decompressed;
 }
 

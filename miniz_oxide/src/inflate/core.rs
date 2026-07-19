@@ -256,8 +256,25 @@ impl Default for BlockBoundaryState {
 
 /// Main decompression struct.
 ///
+/// # Note on the `serde` feature
+///
+/// With the (non-default) `"serde"` feature enabled, this type is `Deserialize`,
+/// which allows persisting/resuming a decompression across a process boundary.
+/// A naive derive would expose every private field to full external control,
+/// bypassing invariants that the state machine normally only enforces along its
+/// natural transition path (e.g. `table_sizes` bounds, or `block_type` being
+/// non-zero where the state machine unconditionally decrements it). Deserializing
+/// such an out-of-spec combination and feeding it to [`decompress()`] could then
+/// panic (out-of-bounds slice or subtract-with-overflow) instead of returning a
+/// clean error.
+///
+/// To avoid this, `Deserialize` for `DecompressorOxide` goes through
+/// [`RawDecompressorOxide`] (via `#[serde(try_from = ...)]`), which re-validates
+/// the invariants that matter before constructing a `DecompressorOxide`. See
+/// <https://github.com/Frommi/miniz_oxide/issues/201>.
 #[cfg_attr(not(feature = "rustc-dep-of-std"), derive(Clone))]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawDecompressorOxide"))]
 pub struct DecompressorOxide {
     /// Current state of the decompressor.
     state: core::State,
@@ -301,6 +318,161 @@ pub struct DecompressorOxide {
     // MAX_HUFF_SYMBOLS_0 + MAX_HUFF_SYMBOLS_1 + 137
     // Extended to 512 to allow masking to help evade bounds checks.
     len_codes: [u8; LEN_CODES_SIZE],
+}
+
+/// Field-for-field mirror of [`DecompressorOxide`], used only as the
+/// intermediate `Deserialize` target (see `#[serde(try_from = ...)]` on
+/// `DecompressorOxide`). Deserializing into this raw/untrusted-input type is
+/// unrestricted; the actual state-machine invariants are re-checked in
+/// `TryFrom<RawDecompressorOxide> for DecompressorOxide` below, before a real
+/// `DecompressorOxide` is ever produced from external data.
+#[cfg(feature = "serde")]
+#[derive(Deserialize)]
+struct RawDecompressorOxide {
+    state: core::State,
+    num_bits: u32,
+    z_header0: u32,
+    z_header1: u32,
+    z_adler32: u32,
+    finish: u8,
+    block_type: u8,
+    check_adler32: u32,
+    dist: u32,
+    counter: u32,
+    num_extra: u8,
+    table_sizes: [u16; MAX_HUFF_TABLES],
+    bit_buf: BitBuffer,
+    tables: [HuffmanTable; MAX_HUFF_TABLES],
+    #[serde(with = "BigArray")]
+    code_size_literal: [u8; MAX_HUFF_SYMBOLS_0],
+    code_size_dist: [u8; MAX_HUFF_SYMBOLS_1],
+    code_size_huffman: [u8; MAX_HUFF_SYMBOLS_2],
+    raw_header: [u8; 4],
+    #[serde(with = "BigArray")]
+    len_codes: [u8; LEN_CODES_SIZE],
+}
+
+/// Error returned when a deserialized [`RawDecompressorOxide`] fails
+/// re-validation in `TryFrom<RawDecompressorOxide> for DecompressorOxide`.
+///
+/// Kept as a simple `&'static str` wrapper (rather than depending on
+/// `std::error::Error`) since this crate is `no_std`-compatible; `Display` is
+/// all `serde`'s `#[serde(try_from = ...)]` requires.
+#[cfg(feature = "serde")]
+#[derive(Debug)]
+pub struct InvalidDecompressorState(&'static str);
+
+#[cfg(feature = "serde")]
+impl ::core::fmt::Display for InvalidDecompressorState {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        write!(f, "invalid DecompressorOxide state: {}", self.0)
+    }
+}
+
+#[cfg(all(feature = "std", feature = "serde"))]
+impl std::error::Error for InvalidDecompressorState {}
+
+#[cfg(feature = "serde")]
+impl ::core::convert::TryFrom<RawDecompressorOxide> for DecompressorOxide {
+    type Error = InvalidDecompressorState;
+
+    /// Re-validates the invariants that [`decompress()`] relies on but that are
+    /// normally only enforced along the state machine's natural transition
+    /// path, so that a maliciously crafted serialized blob cannot put the
+    /// decompressor into a state that leads to an out-of-bounds slice or a
+    /// subtract-with-overflow. See
+    /// <https://github.com/Frommi/miniz_oxide/issues/201>.
+    fn try_from(raw: RawDecompressorOxide) -> Result<Self, Self::Error> {
+        use State::*;
+
+        // Every state from `ReadHufflenTableCodeSize` onward (up to, but not
+        // including, `DoneForever` and the failure states, which don't touch
+        // these fields again) is only reachable, in the normal state machine,
+        // once `ReadTableSizes` has verified
+        // `table_sizes[LITLEN_TABLE] <= 286 && table_sizes[DIST_TABLE] <= 30`,
+        // and `ReadHufflenTableCodeSize` has set
+        // `table_sizes[HUFFLEN_TABLE] == MAX_HUFF_SYMBOLS_2`. `ReadTableSizes`
+        // itself is deliberately excluded: while reading table sizes, the field
+        // legitimately holds transient values (including out-of-range ones,
+        // which get caught by that state's own check on the next call).
+        let table_sizes_should_be_validated = matches!(
+            raw.state,
+            ReadHufflenTableCodeSize
+                | ReadLitlenDistTablesCodeSize
+                | ReadExtraBitsCodeSize
+                | DecodeLitlen
+                | WriteSymbol
+                | ReadExtraBitsLitlen
+                | DecodeDistance
+                | ReadExtraBitsDistance
+                | HuffDecodeOuterLoop1
+                | HuffDecodeOuterLoop2
+        );
+
+        if table_sizes_should_be_validated {
+            if raw.table_sizes[LITLEN_TABLE] > 286 {
+                return Err(InvalidDecompressorState(
+                    "table_sizes[LITLEN_TABLE] exceeds the RFC1951 maximum of 286",
+                ));
+            }
+            if raw.table_sizes[DIST_TABLE] > 30 {
+                return Err(InvalidDecompressorState(
+                    "table_sizes[DIST_TABLE] exceeds the maximum of 30",
+                ));
+            }
+            if raw.table_sizes[HUFFLEN_TABLE] as usize > MAX_HUFF_SYMBOLS_2 {
+                return Err(InvalidDecompressorState(
+                    "table_sizes[HUFFLEN_TABLE] exceeds the maximum of 19",
+                ));
+            }
+        }
+
+        // `block_type` is only consulted (as a huffman-table selector, not its
+        // other meaning as the top-level deflate block type) by `init_tree()`,
+        // which is only invoked from the `ReadHufflenTableCodeSize` and
+        // `ReadLitlenDistTablesCodeSize` state handlers. The latter
+        // unconditionally executes `block_type -= 1` before calling
+        // `init_tree()`; the state machine only ever reaches that point with
+        // `block_type == HUFFLEN_TABLE` (2). Anything else there panics with a
+        // subtract-with-overflow. `init_tree()` itself already safely rejects
+        // out-of-range `block_type` (`> HUFFLEN_TABLE`) via its own `match`, so
+        // we only need to additionally rule out `block_type == 0` for
+        // `ReadLitlenDistTablesCodeSize` specifically.
+        if matches!(raw.state, ReadHufflenTableCodeSize | ReadLitlenDistTablesCodeSize)
+            && raw.block_type as usize > HUFFLEN_TABLE
+        {
+            return Err(InvalidDecompressorState(
+                "block_type is out of the valid 0..=2 range",
+            ));
+        }
+        if raw.state == ReadLitlenDistTablesCodeSize && raw.block_type != HUFFLEN_TABLE as u8 {
+            return Err(InvalidDecompressorState(
+                "block_type must be HUFFLEN_TABLE (2) when resuming in ReadLitlenDistTablesCodeSize",
+            ));
+        }
+
+        Ok(DecompressorOxide {
+            state: raw.state,
+            num_bits: raw.num_bits,
+            z_header0: raw.z_header0,
+            z_header1: raw.z_header1,
+            z_adler32: raw.z_adler32,
+            finish: raw.finish,
+            block_type: raw.block_type,
+            check_adler32: raw.check_adler32,
+            dist: raw.dist,
+            counter: raw.counter,
+            num_extra: raw.num_extra,
+            table_sizes: raw.table_sizes,
+            bit_buf: raw.bit_buf,
+            tables: raw.tables,
+            code_size_literal: raw.code_size_literal,
+            code_size_dist: raw.code_size_dist,
+            code_size_huffman: raw.code_size_huffman,
+            raw_header: raw.raw_header,
+            len_codes: raw.len_codes,
+        })
+    }
 }
 
 impl DecompressorOxide {

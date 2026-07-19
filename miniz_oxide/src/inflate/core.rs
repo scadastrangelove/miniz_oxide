@@ -41,6 +41,18 @@ use serde::{Deserialize, Serialize};
 
 pub const TINFL_LZ_DICT_SIZE: usize = 32_768;
 
+/// Test-only instrumentation for issue #200: counts how many times
+/// `HuffDecodeOuterLoop2` takes the fast direct-copy (`apply_match`) path
+/// versus the slow chunked (`WriteLenBytesToEnd`) path. Used to measure the
+/// slow-path invocation rate regression from #183 / bac1abee and to confirm
+/// the fix restores the fast path. Zero cost outside of `cfg(test)` builds.
+#[cfg(test)]
+pub(crate) static FAST_PATH_COUNT: ::core::sync::atomic::AtomicUsize =
+    ::core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static SLOW_PATH_COUNT: ::core::sync::atomic::AtomicUsize =
+    ::core::sync::atomic::AtomicUsize::new(0);
+
 /// A struct containing huffman code lengths and the huffman code tree used by the decompressor.
 #[cfg_attr(not(feature = "rustc-dep-of-std"), derive(Clone))]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1908,10 +1920,18 @@ pub fn decompress_with_limit(
                     let source_pos = out_buf.position()
                         .wrapping_sub(l.dist as usize) & out_buf_size_mask;
 
-                    let out_len = out_buf.bytes_left();
-                    let match_end_pos = out_buf.position() + l.counter as usize;
-
-                    if match_end_pos > out_len ||
+                    // `bytes_left()` (`max - position`) and `l.counter` are both
+                    // "remaining byte count" quantities, so they are directly
+                    // comparable. Do not compare `position + counter` (an absolute
+                    // position) against `bytes_left()` (a remaining-count) - that
+                    // mixes an absolute bound with a relative one and silently
+                    // forces the slow copy path far more often than necessary
+                    // (regression from #183 / bac1abee, see issue #200). Using
+                    // `bytes_left()` here (rather than reintroducing the old
+                    // `get_ref().len()` absolute check) is also required to keep
+                    // correctly honoring a caller-supplied `decompress_with_limit`
+                    // bound that is smaller than the underlying output slice.
+                    if l.counter as usize > out_buf.bytes_left() ||
                         // miniz doesn't do this check here. Not sure how it makes sure
                         // that this case doesn't happen.
                         (source_pos >= out_pos && (source_pos - out_pos) < l.counter as usize)
@@ -1921,9 +1941,13 @@ pub fn decompress_with_limit(
                         if l.counter == 0 {
                             Action::Jump(DecodeLitlen)
                         } else {
+                            #[cfg(test)]
+                            SLOW_PATH_COUNT.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
                             Action::Jump(WriteLenBytesToEnd)
                         }
                     } else {
+                        #[cfg(test)]
+                        FAST_PATH_COUNT.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
                         apply_match(
                             out_buf.get_mut(),
                             out_pos,
@@ -2377,5 +2401,226 @@ mod test {
         for i in 0..512 {
             assert_eq!(reverse_bits(i), i.reverse_bits());
         }
+    }
+
+    /// Regression coverage for
+    /// <https://github.com/Frommi/miniz_oxide/issues/200>.
+    ///
+    /// `HuffDecodeOuterLoop2` decided between the fast direct-copy
+    /// (`apply_match`) path and the slow chunked (`WriteLenBytesToEnd`) path
+    /// by comparing `match_end_pos` (an absolute output position,
+    /// `out_buf.position() + counter`) against `out_buf.bytes_left()` (a
+    /// *remaining-capacity* count, `max - position`). That's a dimensionally
+    /// inconsistent comparison: it's equivalent to requiring
+    /// `2 * position + counter <= max` instead of the intended
+    /// `position + counter <= max`, which forces the slow path once
+    /// `position` passes roughly half of the current `max` (the current
+    /// call's write-limit bound, e.g. via [`decompress_with_limit`]'s
+    /// `out_max`) - even though there is plenty of real room left before
+    /// `max`. This is purely conservative (it can only make the slow path
+    /// fire *more* than necessary, never allow an out-of-bounds fast copy),
+    /// so it was a perf-only regression from #183 / bac1abee, not a
+    /// memory-safety bug.
+    ///
+    /// `HuffDecodeOuterLoop2` is only reached in the first place near a
+    /// buffer-refill boundary (`decompress_fast`'s inner loop handles
+    /// everything else and only bails out once `bytes_left() < 259`), and in
+    /// that narrow tail window `position` is by construction already close
+    /// to `max` - so essentially *every* evaluation in that window trips the
+    /// buggy condition. This is most visible exactly where #183 intended
+    /// `decompress_with_limit` to be used: incremental/bounded decompression
+    /// into a fixed-size window (e.g. a ring buffer), where every chunk
+    /// boundary is such a tail window. The test below drives decompression
+    /// that way, chunk by chunk, to reproduce the ~100% slow-path rate from
+    /// the original report at a statistically meaningful sample size.
+    #[cfg(feature = "with-alloc")]
+    fn realistic_log_like_payload(target_len: usize) -> Vec<u8> {
+        // xorshift64* - deterministic, no external RNG dependency.
+        struct Xorshift64(u64);
+        impl Xorshift64 {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+        }
+
+        // Log-like lines: mostly-repeated structure with a varying numeric
+        // tail, so the deflate stream contains a realistic mix of long
+        // literal/match runs rather than degenerate single-byte RLE.
+        const LINES: [&[u8]; 4] = [
+            b"2026-07-20T12:00:00Z INFO  request served path=/api/v1/widgets status=200 bytes=",
+            b"2026-07-20T12:00:00Z WARN  retrying upstream connection attempt=3 backoff_ms=250",
+            b"2026-07-20T12:00:00Z ERROR failed to parse payload field=quantity reason=overflow",
+            b"2026-07-20T12:00:00Z DEBUG cache hit key=user:1234 ttl=3600 store=redis-primary-0",
+        ];
+
+        let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
+        let mut plain = Vec::with_capacity(target_len + 4096);
+        while plain.len() < target_len {
+            let line = LINES[(rng.next() as usize) % LINES.len()];
+            plain.extend_from_slice(line);
+            let n = rng.next() % 100_000;
+            // This crate is `no_std` (only `alloc` is guaranteed), so pull
+            // `ToString` from `alloc` explicitly rather than relying on std
+            // prelude injection.
+            use crate::alloc::string::ToString;
+            plain.extend_from_slice(n.to_string().as_bytes());
+            plain.push(b'\n');
+        }
+        plain.truncate(target_len);
+        plain
+    }
+
+    /// Drive decompression through [`decompress_with_limit`] in fixed-size
+    /// chunks, the way a real caller managing a bounded/ring output buffer
+    /// would (this is exactly the usage #183 added `decompress_with_limit`
+    /// for). Each chunk boundary is a `bytes_left() < 259` tail window for
+    /// `HuffDecodeOuterLoop2`.
+    #[cfg(feature = "with-alloc")]
+    fn chunked_decompress_with_limit(
+        compressed: &[u8],
+        expected_len: usize,
+        chunk: usize,
+    ) -> Vec<u8> {
+        let mut out = crate::alloc::vec![0u8; expected_len];
+        let mut decomp = DecompressorOxide::new();
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        loop {
+            let (status, in_consumed, out_consumed) = decompress_with_limit(
+                &mut decomp,
+                &compressed[in_pos..],
+                &mut out,
+                out_pos,
+                chunk,
+                TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | TINFL_FLAG_HAS_MORE_INPUT,
+            );
+            in_pos += in_consumed;
+            out_pos += out_consumed;
+            match status {
+                TINFLStatus::Done => break,
+                TINFLStatus::HasMoreOutput | TINFLStatus::NeedsMoreInput => {
+                    assert!(
+                        out_pos < expected_len || status == TINFLStatus::Done,
+                        "ran out of output space before decompression finished"
+                    );
+                    continue;
+                }
+                other => panic!("unexpected decompress_with_limit status: {other:?}"),
+            }
+        }
+        out.truncate(out_pos);
+        out
+    }
+
+    #[cfg(feature = "with-alloc")]
+    #[test]
+    fn huff_decode_outer_loop2_fast_path_rate_issue_200() {
+        use ::core::sync::atomic::Ordering;
+
+        // Small enough to run fast as part of the default `cargo test`
+        // suite, but with a small enough chunk size relative to the payload
+        // to exercise `HuffDecodeOuterLoop2` thousands of times and give a
+        // statistically meaningful fast/slow mix.
+        const TARGET_LEN: usize = 4 * 1024 * 1024; // 4 MiB
+        const CHUNK: usize = 4096;
+
+        let plain = realistic_log_like_payload(TARGET_LEN);
+        let compressed = crate::deflate::compress_to_vec(&plain, 6);
+
+        FAST_PATH_COUNT.store(0, Ordering::Relaxed);
+        SLOW_PATH_COUNT.store(0, Ordering::Relaxed);
+
+        let decompressed = chunked_decompress_with_limit(&compressed, plain.len(), CHUNK);
+        assert_eq!(
+            decompressed, plain,
+            "decompression produced incorrect output - correctness regression"
+        );
+
+        let fast = FAST_PATH_COUNT.load(Ordering::Relaxed);
+        let slow = SLOW_PATH_COUNT.load(Ordering::Relaxed);
+        let total = fast + slow;
+        assert!(
+            total > 500,
+            "test payload didn't exercise HuffDecodeOuterLoop2 enough to be \
+             meaningful: fast={fast} slow={slow}"
+        );
+
+        let slow_rate = slow as f64 / total as f64;
+
+        // Pre-fix (see issue #200), measured with this exact payload/chunk
+        // size and instrumentation: fast=0 slow=4197, i.e. slow_rate =
+        // 100.00% - the dimensionally-wrong comparison forced the slow path
+        // for *every* HuffDecodeOuterLoop2 evaluation. Post-fix, measured:
+        // fast=3201 slow=996, i.e. slow_rate = 23.73% - only matches
+        // genuinely close to the chunk's remaining capacity (a legitimate
+        // reason to take the slow path, not a bug) do so. The 50% threshold
+        // below has generous margin above the measured post-fix rate while
+        // still catching a reintroduction of the ~100% pre-fix behavior.
+        assert!(
+            slow_rate < 0.50,
+            "HuffDecodeOuterLoop2 slow-path rate is {:.2}% (fast={fast} slow={slow}) - \
+             expected < 50%; the bounds-comparison regression from #183/bac1abee \
+             may have reappeared",
+            slow_rate * 100.0
+        );
+    }
+
+    /// Full-fidelity reproduction of the original issue #200 report:
+    /// a 64 MiB payload (matching "instrumenting both branches on a
+    /// realistic 64 MB payload ... showed 100% of HuffDecodeOuterLoop2
+    /// evaluations taking the slow path"), decompressed in bounded chunks
+    /// via [`decompress_with_limit`]. Not run by default (slow in debug
+    /// builds) - run explicitly with:
+    ///   cargo test --manifest-path miniz_oxide/Cargo.toml --release \
+    ///     --features std huff_decode_outer_loop2_64mib_issue_200 \
+    ///     -- --ignored --nocapture
+    #[cfg(feature = "with-alloc")]
+    #[test]
+    #[ignore]
+    fn huff_decode_outer_loop2_64mib_issue_200() {
+        use ::core::sync::atomic::Ordering;
+
+        const TARGET_LEN: usize = 64 * 1024 * 1024; // 64 MiB, matches the issue report
+        const CHUNK: usize = 4096;
+
+        let plain = realistic_log_like_payload(TARGET_LEN);
+        let compressed = crate::deflate::compress_to_vec(&plain, 6);
+
+        FAST_PATH_COUNT.store(0, Ordering::Relaxed);
+        SLOW_PATH_COUNT.store(0, Ordering::Relaxed);
+
+        let decompressed = chunked_decompress_with_limit(&compressed, plain.len(), CHUNK);
+        assert_eq!(
+            decompressed, plain,
+            "decompression produced incorrect output"
+        );
+
+        let fast = FAST_PATH_COUNT.load(Ordering::Relaxed);
+        let slow = SLOW_PATH_COUNT.load(Ordering::Relaxed);
+        let total = fast + slow;
+        let slow_rate = if total > 0 {
+            slow as f64 / total as f64
+        } else {
+            0.0
+        };
+
+        #[cfg(feature = "std")]
+        std::eprintln!(
+            "issue #200 (64 MiB payload, {CHUNK}-byte chunks) HuffDecodeOuterLoop2 \
+             path mix: fast={fast} slow={slow} total={total} slow_rate={:.4}%",
+            slow_rate * 100.0
+        );
+
+        assert!(
+            slow_rate < 0.50,
+            "HuffDecodeOuterLoop2 slow-path rate is {:.2}% on the 64 MiB reproduction - \
+             expected < 50% post-fix (pre-fix measured value was 100.00%)",
+            slow_rate * 100.0
+        );
     }
 }
